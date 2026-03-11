@@ -16,10 +16,33 @@ create table if not exists players (
   created_at timestamptz default now()
 );
 
--- If upgrading an existing schema, run these to add the new columns:
--- alter table players add column if not exists total_points int default 0;
--- alter table players add column if not exists wins int default 0;
--- alter table players add column if not exists photo_url text;
+-- ============================================================
+-- ⚠️  MIGRATION — run these if upgrading an existing database
+--    (safe to run even if columns already exist)
+-- ============================================================
+alter table players add column if not exists total_points int default 0;
+alter table players add column if not exists wins int default 0;
+alter table players add column if not exists photo_url text;
+
+-- ============================================================
+-- RPC function — atomic increment of player stats
+-- Prevents race conditions when multiple games finish at once
+-- ============================================================
+create or replace function increment_player_stats(
+  p_id     bigint,
+  p_points int,
+  p_wins   int
+)
+returns void
+language sql
+security definer
+as $$
+  update players
+  set
+    total_points = total_points + p_points,
+    wins         = wins         + p_wins
+  where id = p_id;
+$$;
 
 -- Courts
 create table if not exists courts (

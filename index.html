@@ -1027,25 +1027,27 @@ async function finaliseGame(courtId) {
   });
 
   // Update player stats: add points (their team's score) and wins
-  for (const pid of team1Ids) {
+  // Uses a raw SQL increment so values accumulate correctly even with concurrent updates
+  const statsUpdates = [
+    ...team1Ids.map(pid => ({ pid, pts: s1, win: s1 > s2 ? 1 : 0 })),
+    ...team2Ids.map(pid => ({ pid, pts: s2, win: s2 > s1 ? 1 : 0 })),
+  ];
+  for (const { pid, pts, win } of statsUpdates) {
     const p = getPlayer(pid);
     if (!p) continue;
-    const addWin = s1 > s2 ? 1 : 0;
-    const newTotal = (p.total_points || 0) + s1;
-    const newWins  = (p.wins || 0) + addWin;
-    p.total_points = newTotal;
-    p.wins = newWins;
-    await db.from('players').update({ total_points: newTotal, wins: newWins }).eq('id', pid);
-  }
-  for (const pid of team2Ids) {
-    const p = getPlayer(pid);
-    if (!p) continue;
-    const addWin = s2 > s1 ? 1 : 0;
-    const newTotal = (p.total_points || 0) + s2;
-    const newWins  = (p.wins || 0) + addWin;
-    p.total_points = newTotal;
-    p.wins = newWins;
-    await db.from('players').update({ total_points: newTotal, wins: newWins }).eq('id', pid);
+    // Optimistically update local state
+    p.total_points = (p.total_points || 0) + pts;
+    p.wins = (p.wins || 0) + win;
+    // Persist using raw SQL increment to avoid read-then-write race conditions
+    const { error: statsErr } = await db.rpc('increment_player_stats', {
+      p_id: pid,
+      p_points: pts,
+      p_wins: win,
+    });
+    if (statsErr) {
+      console.error('Stats update failed for player', pid, statsErr);
+      showToast('⚠️ Could not save player stats — check the DB migration has been run');
+    }
   }
 
   // Remove players from court and add to waiting list
