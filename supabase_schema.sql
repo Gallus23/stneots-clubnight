@@ -10,8 +10,16 @@ create table if not exists players (
   handle text unique not null,
   color text not null,
   sessions int default 0,
+  total_points int default 0,
+  wins int default 0,
+  photo_url text,
   created_at timestamptz default now()
 );
+
+-- If upgrading an existing schema, run these to add the new columns:
+-- alter table players add column if not exists total_points int default 0;
+-- alter table players add column if not exists wins int default 0;
+-- alter table players add column if not exists photo_url text;
 
 -- Courts
 create table if not exists courts (

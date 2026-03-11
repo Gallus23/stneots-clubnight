@@ -746,7 +746,8 @@ async function loadState() {
     if (e1||e2||e3||e4||e5||e6) throw (e1||e2||e3||e4||e5||e6);
 
     state.players = (players || []).map(p => ({
-      id: p.id, name: p.name, handle: p.handle, color: p.color, sessions: p.sessions
+      id: p.id, name: p.name, handle: p.handle, color: p.color, sessions: p.sessions,
+      total_points: p.total_points || 0, wins: p.wins || 0, photo_url: p.photo_url || null,
     }));
 
     state.courts = (courts || []).map(c => {
@@ -852,7 +853,6 @@ function renderCourts() {
               <div class="score-num">${s ? s[1] : '—'}</div>
             </div>
           </div>
-          <button class="record-score-btn" onclick="openRecordScore(${court.id})">📝 Record Score</button>
         </div>`;
     }
 
@@ -974,22 +974,81 @@ async function promoteWaiting(pid) {
   await db.from('court_players').upsert({ court_id: courtId, player_id: pid });
 }
 
-async function gameFinished(courtId) {
+function gameFinished(courtId) {
+  // Opens a score entry modal; the actual finish happens after score is saved
+  openModal('game-finished-score', { courtId });
+}
+
+async function finaliseGame(courtId) {
+  const s1 = parseInt(document.getElementById('inp-score1').value) || 0;
+  const s2 = parseInt(document.getElementById('inp-score2').value) || 0;
   const court = state.courts.find(c => c.id === courtId);
-  if (!court.playerIds.length) return;
-  const names = court.playerIds.map(id => getPlayer(id)?.name).filter(Boolean);
+  if (!court) return;
+
+  // Determine teams
+  const half = Math.ceil(court.playerIds.length / 2);
+  const team1Ids = court.playerIds.slice(0, half);
+  const team2Ids = court.playerIds.slice(half);
+  const team1Label = team1Ids.map(id => getPlayer(id)?.name.split(' ')[0]).filter(Boolean).join(' & ') || 'Team 1';
+  const team2Label = team2Ids.map(id => getPlayer(id)?.name.split(' ')[0]).filter(Boolean).join(' & ') || 'Team 2';
+
+  // Determine winner ids
+  const winnerIds = s1 > s2 ? team1Ids : s2 > s1 ? team2Ids : [];
+
   const playersCopy = [...court.playerIds];
-  // Optimistic
+  const now = new Date();
+  const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  // Update score history in state
+  court.scoreHistory.push({ team1: team1Label, team2: team2Label, score: [s1, s2], time: timeStr });
+  court.score = null;
+  court.playerIds = [];
+
+  // Optimistic: move players to waiting list
   playersCopy.forEach(pid => {
     if (!state.waitingList.some(e => e.pid === pid)) {
       state.waitingList.push({ pid, joinedAt: Date.now() });
     }
   });
-  court.playerIds = [];
-  court.score = null;
+
+  closeModal();
   renderCourts();
-  showToast(`🏁 Game over on ${court.name}! ${names.length} player${names.length>1?'s':''} back in queue.`);
-  // Persist: remove all players from court, add to waiting list
+
+  const winner = s1 > s2 ? team1Label : s2 > s1 ? team2Label : null;
+  showToast(winner ? `🏆 ${winner} wins ${s1}–${s2}! Players back in queue.` : `It's a draw! ${s1}–${s2}. Players back in queue.`);
+
+  // Persist score
+  await db.from('score_history').insert({
+    court_id: courtId,
+    team1_label: team1Label,
+    team2_label: team2Label,
+    score1: s1,
+    score2: s2,
+  });
+
+  // Update player stats: add points (their team's score) and wins
+  for (const pid of team1Ids) {
+    const p = getPlayer(pid);
+    if (!p) continue;
+    const addWin = s1 > s2 ? 1 : 0;
+    const newTotal = (p.total_points || 0) + s1;
+    const newWins  = (p.wins || 0) + addWin;
+    p.total_points = newTotal;
+    p.wins = newWins;
+    await db.from('players').update({ total_points: newTotal, wins: newWins }).eq('id', pid);
+  }
+  for (const pid of team2Ids) {
+    const p = getPlayer(pid);
+    if (!p) continue;
+    const addWin = s2 > s1 ? 1 : 0;
+    const newTotal = (p.total_points || 0) + s2;
+    const newWins  = (p.wins || 0) + addWin;
+    p.total_points = newTotal;
+    p.wins = newWins;
+    await db.from('players').update({ total_points: newTotal, wins: newWins }).eq('id', pid);
+  }
+
+  // Remove players from court and add to waiting list
   await db.from('court_players').delete().eq('court_id', courtId);
   for (const pid of playersCopy) {
     const existing = await db.from('waiting_list').select('id').eq('player_id', pid).maybeSingle();
@@ -1001,17 +1060,29 @@ async function gameFinished(courtId) {
 
 
 function renderPlayers() {
-  document.getElementById('players-grid').innerHTML = state.players.map(p => `
+  // Sort by wins desc, then total_points desc
+  const sorted = [...state.players].sort((a, b) => (b.wins - a.wins) || (b.total_points - a.total_points));
+  document.getElementById('players-grid').innerHTML = sorted.map((p, i) => {
+    const rank = i + 1;
+    const rankBadge = rank === 1 ? '🥇' : rank === 2 ? '🥈' : rank === 3 ? '🥉' : `#${rank}`;
+    const avatarHtml = p.photo_url
+      ? `<div class="profile-avatar" style="border-color:${p.color};overflow:hidden;padding:0"><img src="${p.photo_url}" style="width:100%;height:100%;object-fit:cover;border-radius:50%"></div>`
+      : `<div class="profile-avatar" style="background:${p.color}22;border-color:${p.color};color:${p.color}">${initials(p.name)}</div>`;
+    return `
     <div class="player-card">
-      <div class="profile-avatar" style="background:${p.color}22;border-color:${p.color};color:${p.color}">${initials(p.name)}</div>
+      <div style="position:relative">
+        ${avatarHtml}
+        <span style="position:absolute;top:-6px;right:calc(50% - 38px);font-size:1rem">${rankBadge}</span>
+      </div>
       <div class="profile-name">${p.name}</div>
       <div class="profile-handle">@${p.handle}</div>
       <div class="profile-stats">
+        <div class="stat"><div class="stat-num">${p.wins}</div><div class="stat-label">Wins</div></div>
+        <div class="stat"><div class="stat-num">${p.total_points}</div><div class="stat-label">Points</div></div>
         <div class="stat"><div class="stat-num">${p.sessions}</div><div class="stat-label">Sessions</div></div>
-        <div class="stat"><div class="stat-num">${state.courts.filter(c=>c.playerIds.includes(p.id)).length + (state.waitingList.some(e=>e.pid===p.id)?1:0)}</div><div class="stat-label">Active</div></div>
       </div>
-    </div>
-  `).join('');
+    </div>`;
+  }).join('');
 }
 
 function renderHistory() {
@@ -1091,6 +1162,29 @@ function openModal(mode, data={}) {
       <div class="modal-actions">
         <button class="btn-secondary" onclick="closeModal()">Cancel</button>
         <button class="btn-primary" onclick="saveScore(${data.courtId}, '${team1}', '${team2}')">Save Score</button>
+      </div>`;
+  } else if (mode === 'game-finished-score') {
+    const court = state.courts.find(c => c.id === data.courtId);
+    const half = Math.ceil(court.playerIds.length / 2);
+    const team1 = court.playerIds.slice(0, half).map(id => getPlayer(id)?.name.split(' ')[0]).filter(Boolean).join(' & ') || 'Team 1';
+    const team2 = court.playerIds.slice(half).map(id => getPlayer(id)?.name.split(' ')[0]).filter(Boolean).join(' & ') || 'Team 2';
+    modal.innerHTML = `
+      <div class="modal-title">🏁 Game Finished — ${court.name}</div>
+      <p style="color:var(--muted);font-size:0.85rem;margin-bottom:18px;text-align:center">Enter the final score before players return to the queue</p>
+      <div class="score-input-grid">
+        <div class="score-input-team">
+          <div class="score-input-label">${team1}</div>
+          <input class="score-input-num" id="inp-score1" type="number" min="0" max="99" value="0" />
+        </div>
+        <div class="score-input-sep">–</div>
+        <div class="score-input-team">
+          <div class="score-input-label">${team2}</div>
+          <input class="score-input-num" id="inp-score2" type="number" min="0" max="99" value="0" />
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn-secondary" onclick="closeModal()">Cancel</button>
+        <button class="btn-primary" onclick="finaliseGame(${data.courtId})">✅ Save & Finish</button>
       </div>`;
   } else if (mode === 'join-court') {
     const court = state.courts.find(c=>c.id===data.courtId);
