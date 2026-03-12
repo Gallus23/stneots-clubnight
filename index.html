@@ -430,7 +430,7 @@
   .profile-name { font-weight: 600; font-size: 1rem; margin-bottom: 4px; }
   .profile-handle { font-size: 0.78rem; color: var(--muted); margin-bottom: 14px; }
 
-  .profile-stats { display: flex; gap: 12px; justify-content: center; }
+  .profile-stats { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
 
   .stat { text-align: center; }
   .stat-num { font-family: 'Bebas Neue', sans-serif; font-size: 1.3rem; color: var(--accent); }
@@ -669,7 +669,6 @@
   <div class="tabs">
     <button class="tab active" onclick="switchTab('courts')">🏟️ Courts</button>
     <button class="tab" onclick="switchTab('players')">👤 Players</button>
-    <button class="tab" onclick="switchTab('history')">📋 History</button>
   </div>
 
   <div class="tab-panel active" id="tab-courts">
@@ -685,13 +684,11 @@
   </div>
 
   <div class="tab-panel" id="tab-players">
-    <div class="section-title">👥 Club Members</div>
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:16px">
+      <div class="section-title" style="margin-bottom:0">👥 Club Members</div>
+      <div id="sort-controls"></div>
+    </div>
     <div class="players-grid" id="players-grid"></div>
-  </div>
-
-  <div class="tab-panel" id="tab-history">
-    <div class="section-title">📋 Session History</div>
-    <div class="history-list" id="history-list"></div>
   </div>
 </div>
 
@@ -718,8 +715,8 @@ let state = {
   players: [],
   courts: [],
   waitingList: [],
-  history: [],
   selectedColor: COLORS[0],
+  playerSort: 'wins',
 };
 
 // ─── DB helpers ───────────────────────────────────────────────────────────────
@@ -733,21 +730,19 @@ async function loadState() {
       { data: courtPlayers,error: e3 },
       { data: waitingRows, error: e4 },
       { data: scoreRows,   error: e5 },
-      { data: history,     error: e6 },
     ] = await Promise.all([
       db.from('players').select('*').order('name'),
       db.from('courts').select('*').order('id'),
       db.from('court_players').select('*'),
       db.from('waiting_list').select('*').order('joined_at'),
       db.from('score_history').select('*').order('recorded_at'),
-      db.from('session_history').select('*').order('created_at', { ascending: false }),
     ]);
 
-    if (e1||e2||e3||e4||e5||e6) throw (e1||e2||e3||e4||e5||e6);
+    if (e1||e2||e3||e4||e5) throw (e1||e2||e3||e4||e5);
 
     state.players = (players || []).map(p => ({
-      id: p.id, name: p.name, handle: p.handle, color: p.color, sessions: p.sessions,
-      total_points: p.total_points || 0, wins: p.wins || 0, photo_url: p.photo_url || null,
+      id: p.id, name: p.name, handle: p.handle, color: p.color,
+      total_points: p.total_points || 0, wins: p.wins || 0, losses: p.losses || 0, photo_url: p.photo_url || null,
     }));
 
     state.courts = (courts || []).map(c => {
@@ -774,12 +769,6 @@ async function loadState() {
       dbId: w.id,
     }));
 
-    state.history = (history || []).map(h => ({
-      id: h.id,
-      date: h.date_label,
-      detail: h.detail,
-      playerIds: h.player_ids || [],
-    }));
 
   } catch (err) {
     console.error('loadState error:', err);
@@ -1029,20 +1018,22 @@ async function finaliseGame(courtId) {
   // Update player stats: add points (their team's score) and wins
   // Uses a raw SQL increment so values accumulate correctly even with concurrent updates
   const statsUpdates = [
-    ...team1Ids.map(pid => ({ pid, pts: s1, win: s1 > s2 ? 1 : 0 })),
-    ...team2Ids.map(pid => ({ pid, pts: s2, win: s2 > s1 ? 1 : 0 })),
+    ...team1Ids.map(pid => ({ pid, pts: s1, win: s1 > s2 ? 1 : 0, loss: s1 < s2 ? 1 : 0 })),
+    ...team2Ids.map(pid => ({ pid, pts: s2, win: s2 > s1 ? 1 : 0, loss: s2 < s1 ? 1 : 0 })),
   ];
-  for (const { pid, pts, win } of statsUpdates) {
+  for (const { pid, pts, win, loss } of statsUpdates) {
     const p = getPlayer(pid);
     if (!p) continue;
     // Optimistically update local state
     p.total_points = (p.total_points || 0) + pts;
     p.wins = (p.wins || 0) + win;
+    p.losses = (p.losses || 0) + loss;
     // Persist using raw SQL increment to avoid read-then-write race conditions
     const { error: statsErr } = await db.rpc('increment_player_stats', {
       p_id: pid,
       p_points: pts,
       p_wins: win,
+      p_losses: loss,
     });
     if (statsErr) {
       console.error('Stats update failed for player', pid, statsErr);
@@ -1061,15 +1052,50 @@ async function finaliseGame(courtId) {
 }
 
 
+function renderSortControls() {
+  const opts = [
+    { val: 'name',    label: 'Name' },
+    { val: 'wins',    label: 'Wins' },
+    { val: 'losses',  label: 'Losses' },
+    { val: 'points',  label: 'Points' },
+    { val: 'games',   label: 'Games' },
+    { val: 'winpct',  label: 'Win %' },
+  ];
+  const el = document.getElementById('sort-controls');
+  if (!el) return;
+  el.innerHTML = '<div class="sort-bar">' +
+    opts.map(o => '<button class="sort-btn' + (state.playerSort === o.val ? ' active' : '') + '" onclick="setSort(\'' + o.val + '\')">' + o.label + '</button>').join('') +
+    '</div>';
+}
+
+function setSort(val) {
+  state.playerSort = val;
+  renderPlayers();
+}
+
 function renderPlayers() {
-  // Sort by wins desc, then total_points desc
-  const sorted = [...state.players].sort((a, b) => (b.wins - a.wins) || (b.total_points - a.total_points));
+  renderSortControls();
+  const sortFn = {
+    name:   (a, b) => a.name.localeCompare(b.name),
+    wins:   (a, b) => (b.wins - a.wins) || (b.total_points - a.total_points),
+    losses: (a, b) => (b.losses - a.losses) || (b.wins - a.wins),
+    points: (a, b) => (b.total_points - a.total_points) || (b.wins - a.wins),
+    games:  (a, b) => ((b.wins + b.losses) - (a.wins + a.losses)) || (b.wins - a.wins),
+    winpct: (a, b) => {
+      const pctA = (a.wins + a.losses) > 0 ? a.wins / (a.wins + a.losses) : 0;
+      const pctB = (b.wins + b.losses) > 0 ? b.wins / (b.wins + b.losses) : 0;
+      return (pctB - pctA) || (b.wins - a.wins);
+    },
+  };
+  const sorted = [...state.players].sort(sortFn[state.playerSort] || sortFn.wins);
   document.getElementById('players-grid').innerHTML = sorted.map((p, i) => {
     const rank = i + 1;
     const rankBadge = rank === 1 ? '🥇' : rank === 2 ? '🥈' : rank === 3 ? '🥉' : `#${rank}`;
     const avatarHtml = p.photo_url
       ? `<div class="profile-avatar" style="border-color:${p.color};overflow:hidden;padding:0"><img src="${p.photo_url}" style="width:100%;height:100%;object-fit:cover;border-radius:50%"></div>`
       : `<div class="profile-avatar" style="background:${p.color}22;border-color:${p.color};color:${p.color}">${initials(p.name)}</div>`;
+    const games = (p.wins || 0) + (p.losses || 0);
+    const winPct = games > 0 ? Math.round((p.wins / games) * 100) : 0;
     return `
     <div class="player-card">
       <div style="position:relative">
@@ -1080,19 +1106,16 @@ function renderPlayers() {
       <div class="profile-handle">@${p.handle}</div>
       <div class="profile-stats">
         <div class="stat"><div class="stat-num">${p.wins}</div><div class="stat-label">Wins</div></div>
+        <div class="stat"><div class="stat-num">${p.losses || 0}</div><div class="stat-label">Losses</div></div>
+        <div class="stat"><div class="stat-num">${games}</div><div class="stat-label">Games</div></div>
+        <div class="stat"><div class="stat-num">${winPct}%</div><div class="stat-label">Win %</div></div>
         <div class="stat"><div class="stat-num">${p.total_points}</div><div class="stat-label">Points</div></div>
-        <div class="stat"><div class="stat-num">${p.sessions}</div><div class="stat-label">Sessions</div></div>
       </div>
+      <button class="edit-name-btn" onclick="openModal('edit-player',{pid:${p.id}})" title="Edit name">✏️ Edit</button>
     </div>`;
   }).join('');
 }
 
-function renderHistory() {
-  document.getElementById('history-list').innerHTML = state.history.map(h => {
-    const names = h.playerIds.map(id=>getPlayer(id)?.name).filter(Boolean).join(', ');
-    return `<div class="history-item"><div class="history-date">${h.date}</div><div><div class="history-players">${names}</div><div class="history-detail">${h.detail}</div></div></div>`;
-  }).join('');
-}
 
 let modalMode = null, modalData = {};
 
@@ -1135,11 +1158,13 @@ function openModal(mode, data={}) {
     );
     modal.innerHTML = `
       <div class="modal-title">⏳ Add to Waiting List</div>
-      <div class="form-group"><label class="form-label">Select Player</label>
-        <select class="form-input" id="inp-waitlist-player">
-          <option value="">-- choose player --</option>
-          ${available.map(p => `<option value="${p.id}">${p.name}</option>`).join('')}
-        </select>
+      <div class="form-group">
+        <label class="form-label">Select Players</label>
+        <div class="multi-select-list" id="inp-waitlist-players">
+          ${available.length
+            ? available.map(p => `<label class="multi-select-item"><input type="checkbox" value="${p.id}"><span>${p.name}</span></label>`).join('')
+            : '<div style="color:var(--muted);font-size:0.85rem;padding:8px 0">No available players</div>'}
+        </div>
       </div>
       <div class="modal-actions"><button class="btn-secondary" onclick="closeModal()">Cancel</button><button class="btn-primary" onclick="addToWaitlist()">Add to Queue</button></div>`;
   } else if (mode === 'record-score') {
@@ -1188,13 +1213,26 @@ function openModal(mode, data={}) {
         <button class="btn-secondary" onclick="closeModal()">Cancel</button>
         <button class="btn-primary" onclick="finaliseGame(${data.courtId})">✅ Save & Finish</button>
       </div>`;
+  } else if (mode === 'edit-player') {
+    const p = getPlayer(data.pid);
+    modal.innerHTML = `
+      <div class="modal-title">✏️ Edit Player Name</div>
+      <div class="form-group"><label class="form-label">Full Name</label><input class="form-input" id="inp-edit-name" value="${p.name}" placeholder="Player name"/></div>
+      <div class="modal-actions"><button class="btn-secondary" onclick="closeModal()">Cancel</button><button class="btn-primary" onclick="savePlayerName(${p.id})">Save</button></div>`;
   } else if (mode === 'join-court') {
     const court = state.courts.find(c=>c.id===data.courtId);
     const available = state.players.filter(p=>!state.courts.some(c=>c.playerIds.includes(p.id))&&!state.waitingList.some(e=>e.pid===p.id));
+    const slotsOpen = court.maxPlayers - court.playerIds.length;
     modal.innerHTML = `
       <div class="modal-title">Join ${court.name}</div>
-      <div class="form-group"><label class="form-label">Select Player</label>
-        <select class="form-input" id="inp-player"><option value="">-- choose player --</option>${available.map(p=>`<option value="${p.id}">${p.name}</option>`).join('')}</select>
+      <p style="color:var(--muted);font-size:0.82rem;margin-bottom:12px">${slotsOpen} slot${slotsOpen !== 1 ? 's' : ''} available — select up to ${slotsOpen} player${slotsOpen !== 1 ? 's' : ''}</p>
+      <div class="form-group">
+        <label class="form-label">Select Players</label>
+        <div class="multi-select-list" id="inp-players">
+          ${available.length
+            ? available.map(p=>`<label class="multi-select-item"><input type="checkbox" value="${p.id}"><span>${p.name}</span></label>`).join('')
+            : '<div style="color:var(--muted);font-size:0.85rem;padding:8px 0">No available players</div>'}
+        </div>
       </div>
       <div class="modal-actions"><button class="btn-secondary" onclick="closeModal()">Cancel</button><button class="btn-primary" onclick="joinCourt(${data.courtId})">Join Court</button></div>`;
   }
@@ -1216,12 +1254,24 @@ async function addPlayer() {
   const newHandle = handle || name.toLowerCase().replace(/\s+/g,'_');
   closeModal();
   const { data, error } = await db.from('players')
-    .insert({ name, handle: newHandle, color: state.selectedColor, sessions: 0 })
+    .insert({ name, handle: newHandle, color: state.selectedColor })
     .select().single();
   if (error) { showToast('⚠️ Could not add player: ' + error.message); return; }
-  state.players.push({ id: data.id, name: data.name, handle: data.handle, color: data.color, sessions: 0 });
+  state.players.push({ id: data.id, name: data.name, handle: data.handle, color: data.color, total_points: 0, wins: 0, losses: 0 });
   renderAll();
   showToast(`${name} added! 🏸`);
+}
+
+async function savePlayerName(pid) {
+  const name = document.getElementById('inp-edit-name').value.trim();
+  if (!name) { showToast('Please enter a name'); return; }
+  const p = getPlayer(pid);
+  closeModal();
+  p.name = name;
+  renderPlayers();
+  const { error } = await db.from('players').update({ name }).eq('id', pid);
+  if (error) { showToast('⚠️ Could not save name: ' + error.message); }
+  else { showToast(`Name updated to ${name} ✓`); }
 }
 
 function openRecordScore(courtId) {
@@ -1251,12 +1301,17 @@ async function saveScore(courtId, team1, team2) {
 }
 
 async function addToWaitlist() {
-  const pid = parseInt(document.getElementById('inp-waitlist-player').value);
-  if (!pid) { showToast('Select a player'); return; }
-  state.waitingList.push({ pid, joinedAt: Date.now() });
-  closeModal(); renderCourts();
-  showToast(`${getPlayer(pid).name} added to waiting list ⏳`);
-  await db.from('waiting_list').insert({ player_id: pid });
+  const checkboxes = document.querySelectorAll('#inp-waitlist-players input[type=checkbox]:checked');
+  const pids = [...checkboxes].map(cb => parseInt(cb.value));
+  if (!pids.length) { showToast('Select at least one player'); return; }
+  closeModal();
+  for (const pid of pids) {
+    state.waitingList.push({ pid, joinedAt: Date.now() });
+    await db.from('waiting_list').insert({ player_id: pid });
+  }
+  renderCourts();
+  const names = pids.map(pid => getPlayer(pid)?.name).filter(Boolean).join(', ');
+  showToast(`${names} added to waiting list ⏳`);
 }
 
 function openJoinCourt(courtId) {
@@ -1266,19 +1321,30 @@ function openJoinCourt(courtId) {
 }
 
 async function joinCourt(courtId) {
-  const pid = parseInt(document.getElementById('inp-player').value);
-  if (!pid) { showToast('Select a player'); return; }
+  const checkboxes = document.querySelectorAll('#inp-players input[type=checkbox]:checked');
+  const pids = [...checkboxes].map(cb => parseInt(cb.value));
+  if (!pids.length) { showToast('Select at least one player'); return; }
   const court = state.courts.find(c=>c.id===courtId);
-  if (court.playerIds.length >= court.maxPlayers) {
-    state.waitingList.push({ pid, joinedAt: Date.now() });
-    showToast(`${getPlayer(pid).name} added to waiting list`);
-    closeModal(); renderCourts();
-    await db.from('waiting_list').insert({ player_id: pid });
-  } else {
+  const slotsOpen = court.maxPlayers - court.playerIds.length;
+  closeModal();
+  const toJoin = pids.slice(0, slotsOpen);
+  const toWait = pids.slice(slotsOpen);
+  for (const pid of toJoin) {
     court.playerIds.push(pid);
-    showToast(`${getPlayer(pid).name} joined ${court.name}!`);
-    closeModal(); renderCourts();
     await db.from('court_players').upsert({ court_id: courtId, player_id: pid });
+  }
+  for (const pid of toWait) {
+    state.waitingList.push({ pid, joinedAt: Date.now() });
+    await db.from('waiting_list').insert({ player_id: pid });
+  }
+  renderCourts();
+  if (toJoin.length) {
+    const names = toJoin.map(pid => getPlayer(pid)?.name).filter(Boolean).join(', ');
+    showToast(`${names} joined ${court.name}!`);
+  }
+  if (toWait.length) {
+    const names = toWait.map(pid => getPlayer(pid)?.name).filter(Boolean).join(', ');
+    showToast(`${names} added to waiting list (court full)`);
   }
 }
 
@@ -1327,13 +1393,13 @@ function fabAction() {
 }
 
 function switchTab(name) {
-  document.querySelectorAll('.tab').forEach((t,i) => t.classList.toggle('active', ['courts','players','history'][i]===name));
+  document.querySelectorAll('.tab').forEach((t,i) => t.classList.toggle('active', ['courts','players'][i]===name));
   document.querySelectorAll('.tab-panel').forEach(p=>p.classList.remove('active'));
   document.getElementById('tab-'+name).classList.add('active');
   renderAll();
 }
 
-function renderAll() { renderCourts(); renderPlayers(); renderHistory(); }
+function renderAll() { renderCourts(); renderPlayers(); }
 
 loadState();
 
